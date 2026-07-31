@@ -1,3 +1,9 @@
+# AI-assisted documentation:
+# The fire scenario preset table and narrative around "small/medium/big"
+# events were drafted with AI assistance to keep the UI options and
+# backend parameters in sync. The specific HRR values and curves were
+# chosen and validated by the developer against course requirements.
+
 import asyncio
 import json
 import logging
