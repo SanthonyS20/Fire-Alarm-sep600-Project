@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
+</head>
+<body>
+    <header class="topbar">
+        <div>
+            <h1>{{ title }}</h1>
+            <p>House fire digital twin with room physics starter model and spread prediction</p>
+        </div>
+
+        <div class="topbar-actions">
+            <button id="theme-toggle" type="button" class="theme-toggle" aria-pressed="false">
+                Dark mode
+            </button>
+            <button id="reset-btn" type="button" class="danger">
+                Reset
+            </button>
+        </div>
+
+        <div class="topbar-status">
+            <div class="status-chip">
+                <span class="chip-label">Panel</span>
+                <span id="panel-status">Loading...</span>
+            </div>
+            <div class="status-chip">
+                <span class="chip-label">Silenced</span>
+                <span id="panel-silenced">Loading...</span>
+            </div>
+            <div class="status-chip">
+                <span class="chip-label">Trouble</span>
+                <span id="panel-trouble">Loading...</span>
+            </div>
+            <div class="status-chip">
+                <span class="chip-label">Supervisory</span>
+                <span id="panel-supervisory">Loading...</span>
+            </div>
+            <div class="status-chip">
+                <span class="chip-label">Hall Alarm</span>
+                <span id="hall-alarm-status">Loading...</span>
+            </div>
+            <div class="status-chip">
+                <span class="chip-label">Time</span>
+                <span id="sim-time">0 s</span>
+            </div>
+        </div>
+    </header>
+
+    <main class="layout">
+        <section class="card floorplan-card">
+            <div class="card-header">
+                <div>
+                    <h2>House Floor Plan</h2>
+                    <p>Click a room to inspect it. Click a door to open or close it. Enable placement mode to click inside a room and place a fire ignition point.</p>
+                </div>
+                <div class="legend">
+                    <span class="legend-item normal">Normal</span>
+                    <span class="legend-item smoke">Smoke</span>
+                    <span class="legend-item risk">High Risk</span>
+                    <span class="legend-item alarm">Alarm</span>
+                    <span class="legend-item offline">Offline</span>
+                </div>
+            </div>
+
+            <section class="scenario-toolbar" aria-label="Fire scenario controls">
+                <div class="scenario-group">
+                    <label for="fire-size-select">Fire size</label>
+                    <select id="fire-size-select">
+                        <option value="small">Small</option>
+                        <option value="medium" selected>Medium</option>
+                        <option value="big">Big</option>
+                    </select>
+                </div>
+
+                <div class="scenario-group">
+                    <label for="fire-growth-select">Growth curve</label>
+                    <select id="fire-growth-select">
+                        <option value="">Default by size</option>
+                        <option value="t_squared_slow">Slow</option>
+                        <option value="t_squared_medium">Medium</option>
+                        <option value="t_squared_fast">Fast</option>
+                        <option value="t_squared_ultrafast">Ultra-fast</option>
+                    </select>
+                </div>
+
+                <div class="scenario-group scenario-button-group">
+                    <button id="placement-mode-btn" type="button" aria-pressed="false">
+                        Click-to-place ignition: Off
+                    </button>
+                </div>
+
+                <div class="scenario-group scenario-hint-wrap">
+                    <div id="placement-hint" class="placement-hint">
+                        Select a room, turn on placement mode, then click inside the room to place ignition.
+                    </div>
+                </div>
+            </section>
+
+            <div class="svg-wrap">
+                <svg id="floorplan-svg" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid meet">
+                    <g id="floor-outline-layer"></g>
+                    <g id="room-layer"></g>
+                    <g id="opening-layer"></g>
+                    <g id="sensor-layer"></g>
+                    <g id="flow-layer"></g>
+                    <g id="fire-layer"></g>
+                    <g id="label-layer"></g>
+                </svg>
+            </div>
+
+            <div class="prediction-strip">
+                <div>
+                    <strong>Predicted next room:</strong>
+                    <span id="prediction-next-room">None</span>
+                </div>
+                <div>
+                    <strong>Estimated spread time:</strong>
+                    <span id="prediction-spread-time">N/A</span>
+                </div>
+            </div>
+        </section>
+
+        <aside class="sidebar">
+            <section class="card">
+                <h2>Room Details</h2>
+                <div id="selected-room-empty" class="empty-state">
+                    Click a room in the floor plan.
+                </div>
+
+                <div id="selected-room-panel" class="detail-panel hidden">
+                    <h3 id="detail-room-name">Room</h3>
+                    <div class="detail-grid">
+                        <div><span class="detail-label">Type</span><span id="detail-room-type"></span></div>
+                        <div><span class="detail-label">Status</span><span id="detail-room-status"></span></div>
+                        <div><span class="detail-label">Upper Temp</span><span id="detail-upper-temp"></span></div>
+                        <div><span class="detail-label">Lower Temp</span><span id="detail-lower-temp"></span></div>
+                        <div><span class="detail-label">Smoke Mass</span><span id="detail-smoke-mass"></span></div>
+                        <div><span class="detail-label">Visibility</span><span id="detail-visibility"></span></div>
+                        <div><span class="detail-label">Layer Height</span><span id="detail-layer-height"></span></div>
+                        <div><span class="detail-label">Ignition Risk</span><span id="detail-ignition-risk"></span></div>
+                        <div><span class="detail-label">Untenability Risk</span><span id="detail-untenability-risk"></span></div>
+                        <div><span class="detail-label">Detector</span><span id="detail-detector-status"></span></div>
+                        <div><span class="detail-label">Fire Size</span><span id="detail-fire-size"></span></div>
+                        <div><span class="detail-label">Growth</span><span id="detail-growth-curve"></span></div>
+                        <div><span class="detail-label">HRR</span><span id="detail-hrr"></span></div>
+                        <div><span class="detail-label">Ignition Point</span><span id="detail-ignition-point"></span></div>
+                    </div>
+
+                    <div class="detail-actions">
+                        <button id="detail-ignite-btn">Ignite Room</button>
+                        <button id="detail-offline-btn">Toggle Detector Offline</button>
+                        <button id="detail-pull-btn">Pull Station</button>
+                        <button id="detail-hall-confirm-btn" class="secondary">Hall Confirm On</button>
+                        <button id="detail-door-toggle-btn" class="secondary">Toggle Door Open/Closed</button>
+                    </div>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Spread Candidates</h2>
+                <div id="candidate-list" class="candidate-list"></div>
+            </section>
+
+            <section class="card">
+                <h2>Event Log</h2>
+                <ul id="event-log" class="event-log"></ul>
+            </section>
+        </aside>
+    </main>
+
+    <script src="{{ url_for('static', path='/app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,631 @@
+Here’s a compact, “for-AI” description of what’s in `app.py`, focused only on structure, globals, and function roles.
+
+***
+
+## Module role
+
+`app.py` defines a FastAPI service that:
+
+- Holds a global `system_state` for a fire-alarm building simulation.
+- Runs an async simulation loop that updates `system_state`.
+- Exposes HTTP endpoints for:
+  - UI (`/`)
+  - State read (`/state`, `/stream`)
+  - State-changing actions (`/action`)
+- Integrates with external hardware via a “motor bridge” based on the hall alarm state.
+
+***
+
+## Key globals
+
+- `app: FastAPI` — main web application.
+- `templates: Jinja2Templates` — template engine for HTML.
+- `system_state` — mutable dict-like simulation state created by `build_initial_state()`.
+- `state_lock: asyncio.Lock` — protects concurrent access to `system_state`.
+- `MOTOR_BRIDGE_PORT: str` — serial port name (env, default `"COM4"`).
+- `MOTOR_BRIDGE_BAUD: int` — serial baud rate (env, default `115200`).
+- `MOTOR_BRIDGE_MODE: str` — `"serial"` or `"subprocess"` (env, default `"serial"`).
+- `HALL_ROOM_ID: str` — ID of hallway room (`"hall"`).
+- `_last_hall_alarm_state: bool | None` — previous hall alarm state for edge detection.
+- `_serial_connection` — cached `serial.Serial` instance or `None`.
+
+***
+
+## Data models
+
+- `ActionRequest(BaseModel)` — request body for `/action`:
+  - `action: str`
+  - `room_id: str | None`
+  - `opening_id: str | None`
+  - `fire_size: str | None`
+  - `growth_curve: str | None`
+  - `ignition_x: float | None`
+  - `ignition_y: float | None`
+
+***
+
+## Core helpers
+
+- `get_room(room_id)` — return room object from `system_state["rooms"]`.
+- `get_opening(opening_id)` — return opening object from `system_state["openings"]`.
+- `serialize_point(point)` — `{ "x": point.x, "y": point.y }`.
+- `serialize_polygon(polygon)` — list of serialized points from `polygon.points`.
+- `clamp_point_to_room(room_id, x, y)` — clamp (x, y) inside room’s geometry bounding box; default to label anchor if missing.
+
+***
+
+## Fire configuration and frontend shaping
+
+- `configure_fire_scenario(room_id, fire_size, growth_curve, ignition_x, ignition_y)`  
+  Set room fuel parameters (HRR max, growth curve, scenario size, ignition point) based on presets; return `True/False`.
+
+- `build_frontend_room(room_id, room)`  
+  Produce JSON-ready room representation (meta, geometry, alarm/prediction, `display_status`).
+
+- `build_frontend_opening(opening_id, opening)`  
+  Produce JSON-ready opening representation (topology, dimensions, open/closed).
+
+- `build_frontend_state()`  
+  Produce full state snapshot for frontend: house, floors, rooms, openings, sim, panel, adjacency, prediction, events.
+
+***
+
+## Motor bridge / hall alarm
+
+- `_ensure_serial_connection()`  
+  Lazy-init and return serial connection when `MOTOR_BRIDGE_MODE == "serial"`.
+
+- `send_motor_command(command)`  
+  Send command via serial or subprocess to the motor bridge, with error handling.
+
+- `get_hall_alarm_active()`  
+  Compute boolean: hall room in alarm (manual pull or detectors).
+
+- `update_hall_motor_bridge()`  
+  Compare current hall alarm state with `_last_hall_alarm_state`; send `"FIRE_ON"` / `"FIRE_OFF"` when it changes and update `_last_hall_alarm_state`.
+
+***
+
+## Derived state and panel actions
+
+- `refresh_derived_state()`  
+  Recompute predictions, panel state, and hall motor bridge state.
+
+- `reset_simulation_state()`  
+  Rebuild `system_state` from scratch and refresh derived state.
+
+- `toggle_room_offline(room_id)`  
+  Flip `room.alarm.offline` and log corresponding events; clear burning and manual pull when offline.
+
+- `activate_pull_station(room_id)`  
+  Set manual pull station in given room or hall and log event.
+
+- `toggle_supervisory()`  
+  Flip `panel.sprinkler_valve_tamper` and log supervisory event.
+
+- `toggle_opening(opening_id)`  
+  Flip `opening.is_open` and log opening event.
+
+- `silence_panel()`  
+  Set `panel.silenced = True` and log panel event.
+
+***
+
+## Prediction and simulation loop
+
+- `update_top_prediction()`  
+  For each burning room and its neighbors, compute spread scores based on temperature, smoke, door state, and neighbor risk; store top candidates and most likely next room in `system_state["prediction"]`.
+
+- `async def simulation_loop()`  
+  While running:
+  - Under `state_lock`, if `system_state["sim"]["running"]` is true:
+    - Call `simulation_step(system_state)` and `refresh_derived_state()`.
+  - Sleep for `system_state["sim"]["dt_s"]`.  
+  Handle cancellation and errors.
+
+***
+
+## FastAPI lifecycle hooks
+
+- `@app.on_event("startup") async def startup_event()`  
+  Initialize derived state, `_last_hall_alarm_state`, and start `simulation_loop()` as `app.state.sim_task`.
+
+- `@app.on_event("shutdown") async def shutdown_event()`  
+  Cancel `sim_task` and close `_serial_connection`.
+
+***
+
+## HTTP endpoints
+
+- `@app.get("/") async def dashboard(request)`  
+  Render `dashboard.html`.
+
+- `@app.get("/state") async def get_state()`  
+  Under `state_lock`, return `build_frontend_state()`.
+
+- `@app.get("/stream") async def stream(request)`  
+  SSE endpoint: repeatedly emits `build_frontend_state()` JSON with interval `sim["dt_s"]` until client disconnects.
+
+- `@app.post("/action") async def perform_action(action_request)`  
+  Under `state_lock`, dispatch on `action_request.action` to:
+  - ignite room (with `configure_fire_scenario` + `ignite_room` + `add_event`),
+  - toggle room offline,
+  - activate pull station,
+  - toggle supervisory,
+  - toggle opening,
+  - silence panel,
+  - reset simulation,
+  - pause simulation.  
+  Most actions end with `refresh_derived_state()`.
+
+-------------------------------------------------------
+
+Dashboard.html
+
+Here’s the same compact style for `dashboard.html`.
+
+***
+
+## File: `dashboard.html`
+
+### Module role
+
+This is the front-end HTML template for the fire alarm digital twin dashboard. It provides the page layout and UI text for:
+
+- Viewing the house floor plan.
+- Inspecting rooms and doors.
+- Placing an ignition point inside a selected room.
+- Showing prediction status like next room and estimated spread time.
+
+### What it contains
+
+- Page content headed by **“House Floor Plan”**.
+- User instructions:
+  - click a room to inspect it,
+  - click a door to open or close it,
+  - enable placement mode to place a fire ignition point.
+- Status legend labels:
+  - Normal, Smoke, High Risk, Alarm, Offline.
+- Prompt text for ignition placement mode.
+- Prediction display fields:
+  - `Predicted next room: None`
+  - `Estimated spread time: N/A`
+
+### AI-relevant takeaway
+
+------------------------------------------------------------
+
+Here’s the compact AI-focused description for `style.css`.
+
+***
+
+## File: `style.css`
+
+### Module role
+
+This file defines the visual styling for the fire alarm dashboard UI. It controls:
+
+- Light and dark themes.
+- Layout of the dashboard and sidebar.
+- Styling for rooms, openings, sensors, event logs, prediction cards, and controls.
+- Color/status mapping for simulation states like normal, smoke, risk, alarm, and offline.
+
+### What it contains
+
+- CSS variables in `:root` for colors, borders, shadows, and status fills/strokes.
+- A dark theme override under `:root[data-theme="dark"]`.
+- Base styling for `body`, `button`, `select`, cards, layout containers, and responsive behavior.
+- Styles for:
+  - top bar and status chips,
+  - floorplan container and SVG elements,
+  - room classes such as `.normal`, `.smoke`, `.risk`, `.alarm`, `.offline`,
+  - openings/doors (`.opening`, `.opening-line`, `.opening-group`),
+  - prediction UI,
+  - candidate/event lists,
+  - mobile breakpoints.
+
+### AI-relevant takeaway
+
+This file is purely presentation logic. It does not contain application behavior, only CSS rules that map simulation/UI states to appearance.
+
+-------------------------------------------------------
+
+Here’s the compact AI-focused description for `app.js`.
+
+***
+
+## File: `app.js`
+
+### Module role
+
+This is the main front-end JavaScript for the fire alarm dashboard. It:
+
+- Fetches and renders simulation state from the backend.
+- Draws and updates the SVG floorplan.
+- Handles user interactions like selecting rooms, opening doors, toggling placement mode, and changing theme.
+- Renders prediction, detail, and event-log panels.
+- Listens to live updates through SSE.
+
+### Key globals
+
+- `appState` — latest backend state snapshot.
+- `selectedRoomId` — currently selected room.
+- `placementModeEnabled` — whether ignition placement mode is active.
+- `eventSource` — active Server-Sent Events connection.
+- Many cached DOM references for panel labels, buttons, lists, SVG layers, and detail fields.
+
+### Core helper functions
+
+- `getSystemTheme()` / `getStoredTheme()` / `getEffectiveTheme()` — determine current UI theme.
+- `applyTheme(theme)` / `toggleTheme()` / `watchSystemThemeChanges()` — manage light/dark theme state.
+- `fmt(value, digits)` — safe numeric formatting.
+- `roomClassName(displayStatus, isAdjacentAlarm)` — map room status to CSS class.
+- `clamp01(value)` — constrain a number to 0–1.
+- `getHeatOpacity(room)` / `getSmokeOpacity(room)` / `getFireIntensity(room)` / `getInterfaceRatio(room)` — derive visual intensity values from room state.
+- `getIgnitionPoint(room)` — return ignition coordinates or fallback anchor.
+- `polygonPointsString(points)` / `pointInPolygon(point, polygon)` / `getSvgPointFromEvent(event)` — SVG geometry helpers.
+- `updatePlacementButton()` / `updatePlacementHint()` — update placement-mode UI text/state.
+- `getRoomById(roomId)` / `getAdjacentRoomIds(roomId)` / `getAlarmRoomIds()` / `getHallRoom()` / `isHallAlarmActive()` / `updateHallIndicator()` / `isWarningRoom(room)` / `getDoorForSelectedRoom()` — state lookup helpers for rooms/doors/alarm status.
+- `updateSvgViewBox()` — resize SVG viewport to fit the floorplan.
+
+### Rendering functions
+
+- `renderFloorOutlines()` — draw floor boundaries in SVG.
+- The file also contains rendering logic for rooms, openings, sensors, fire overlays, labels, candidate predictions, selected-room details, and events.
+
+### Interaction / state sync functions
+
+- Functions in this file support:
+  - selecting a room,
+  - toggling openings,
+  - placing ignition points,
+  - firing actions to the backend,
+  - refreshing the UI from backend state,
+  - keeping the event stream connected.
+
+### AI-relevant takeaway
+
+This file is the full client-side controller for the dashboard. It contains mostly UI/state/rendering logic, not simulation physics; its job is to transform backend JSON into interactive visuals and controls.
+
+---------------------------------------------------------
+
+Here’s the compact AI-focused description for `state_manager.py`.
+
+***
+
+## File: `state_manager.py`
+
+### Module role
+
+This file builds and maintains the core simulation state for the fire alarm digital twin. It creates the initial rooms/state graph, updates the panel state, and records events.
+
+### Key functions
+
+- `build_initial_rooms()`  
+  Creates a `RoomSimulation` object for each room in `ROOM_METAS`, using geometry and default fuel, layer, alarm, and prediction state.
+
+- `build_adjacency()`  
+  Builds a bidirectional room adjacency map from `OPENINGS`, so the simulation knows which rooms connect to which.
+
+- `build_initial_state()`  
+  Returns the full initial `system_state` dict, including:
+  - simulation settings,
+  - panel state,
+  - house metadata,
+  - room metadata and geometry,
+  - openings,
+  - adjacency,
+  - initial rooms,
+  - empty prediction/history,
+  - initial system event.
+
+- `add_event(system_state, message, event_type="system", severity="info")`  
+  Inserts a new event at the front of `system_state["events"]` and keeps only the most recent 50.
+
+- `update_panel(system_state)`  
+  Recomputes panel status from room alarm/trouble states and supervisory state:
+  - sets `panel.status` to `Alarm`, `Trouble`, `Supervisory`, or `Normal`,
+  - clears `panel.silenced`,
+  - populates `panel.active_signals`,
+  - updates `panel.event_count`.
+
+### AI-relevant takeaway
+
+This file is the state initializer and state reducer for the backend. It defines the simulation’s starting data, event logging, and panel-status aggregation logic.
+
+------------------------------------------------------------
+
+Here’s the compact AI-focused description for `simulation_engine.py`.
+
+***
+
+## File: `simulation_engine.py`
+
+### Module role
+
+This file contains the fire/smoke simulation logic. It updates room fire growth, heat/smoke movement, detector states, risk predictions, and possible secondary ignitions each simulation step.
+
+### Key constants
+
+- `CP_AIR_KJ_PER_KG_K`, `AIR_DENSITY_KG_PER_M3`, `AMBIENT_OXYGEN_FRACTION`, `AMBIENT_PRESSURE_PA` — physical constants used in the model.
+- `SMOKE_YIELD_KG_PER_KJ`, `CONVECTIVE_FRACTION` — conversion factors for smoke and heat release.
+- `T_SQUARED_ALPHA` — growth-rate coefficients for fire growth curves.
+
+### Core functions
+
+- `ignite_room(system_state, room_id)`  
+  Marks a room as burning unless it is offline, and stores the burn start time.
+
+- `get_room_height_m(room)`  
+  Estimates room height from volume/area with a minimum floor.
+
+- `get_fire_time_s(system_state, room)`  
+  Returns time since ignition for a burning room.
+
+- `get_growth_alpha(room)`  
+  Returns the fire growth coefficient for the room’s configured growth curve.
+
+- `update_layer_geometry(room)`  
+  Recomputes upper/lower layer volumes and masses from the current interface height.
+
+- `compute_target_hrr_kw(room, fire_time_s)`  
+  Calculates target heat release rate based on t-squared growth and oxygen limitation.
+
+- `update_fire_hrr(room, dt_s, target_hrr_kw)`  
+  Moves the room’s HRR toward the target value with a response rate.
+
+- `plume_entrainment_kg_per_s(room)`  
+  Estimates plume entrainment mass flow from HRR and interface height.
+
+- `update_fire_room(system_state, room)`  
+  Updates a burning room’s heat, smoke, oxygen, pressure, CO, and layer structure; also handles decay when not burning.
+
+- `update_smoke_optics(room)`  
+  Computes smoke optical density and visibility from smoke concentration.
+
+- `opening_flow_factor(opening)`  
+  Returns an effective flow area based on whether the opening is open or closed.
+
+- `transfer_between_rooms(system_state)`  
+  Transfers smoke, heat, oxygen, and CO through openings between adjacent rooms; also records incoming flow values for prediction.
+
+- `cool_and_recover_room(system_state, room)`  
+  Applies passive cooling and recovery for non-burning rooms.
+
+- `update_detector_state(room)`  
+  Sets smoke/heat detector status based on room conditions or offline/manual-pull state.
+
+- `update_prediction_state(room)`  
+  Computes room ignition risk, untenability risk, and estimated alarm/flashover timing.
+
+- `maybe_trigger_secondary_ignition(system_state)`  
+  Starts combustion in a non-burning room if heat/smoke exposure becomes severe enough.
+
+- `simulation_step(system_state)`  
+  Advances the whole system by one timestep:
+  - increments simulation time,
+  - clears per-step incoming flow values,
+  - updates all burning rooms,
+  - transfers between rooms,
+  - cools/recovers rooms,
+  - updates detectors and predictions,
+  - checks for secondary ignition.
+
+### AI-relevant takeaway
+
+This file is the physics/logic engine of the app. It turns the state data into a stepwise fire and smoke simulation, and it drives detector alarms and prediction outputs.
+
+--------------------------------------------------------------------------------------------
+
+Prediction_Engine.py is empty
+
+--------------------------------------------------------------------------------------------
+
+Here’s the compact AI-focused description for `simulation_models.py`.
+
+***
+
+## File: `simulation_models.py`
+
+### Module role
+
+This file defines the Pydantic data models used for room simulation state, fire fuel state, layer state, alarm state, and prediction state.
+
+### Models
+
+- `FuelState`  
+  Tracks fire fuel and ignition settings:
+  - fuel type/load,
+  - ignition temperature,
+  - burning state,
+  - burn start time,
+  - current and maximum HRR,
+  - growth curve,
+  - scenario size,
+  - ignition point.
+
+- `LayerState`  
+  Tracks compartment fire conditions:
+  - upper/lower temperatures,
+  - layer masses and volumes,
+  - smoke mass and optical density,
+  - interface height,
+  - oxygen fraction,
+  - CO concentration,
+  - visibility,
+  - pressure.
+
+- `AlarmState`  
+  Tracks detector/alarm status:
+  - detector ID/type,
+  - smoke detector state,
+  - heat detector state,
+  - manual pull station,
+  - offline/trouble flags.
+
+- `PredictionState`  
+  Tracks hazard predictions:
+  - ignition risk,
+  - untenability risk,
+  - predicted time to alarm/flashover,
+  - incoming heat flux,
+  - incoming smoke flow.
+
+- `RoomSimulation`  
+  Aggregates the full state for one room:
+  - room metadata,
+  - geometry-related quantities,
+  - `fuel`,
+  - `state`,
+  - `alarm`,
+  - `prediction`.
+
+### AI-relevant takeaway
+
+This file is the schema layer for the simulation. It defines the structured objects that all the other simulation and UI code read and update.
+
+--------------------------------------------------------------------
+
+Here’s the compact AI-focused description for `panel_models.py`.
+
+***
+
+## File: `panel_models.py`
+
+### Module role
+
+This file defines the Pydantic models for the fire alarm panel state and its active signals.
+
+### Models
+
+- `PanelSignal`  
+  Represents one panel signal entry:
+  - `type`
+  - `source`
+  - `message`
+
+- `PanelState`  
+  Represents overall panel status:
+  - `status` (`Normal`, `Alarm`, `Trouble`, `Supervisory`, etc.)
+  - `silenced`
+  - `trouble`
+  - `supervisory`
+  - `sprinkler_valve_tamper`
+  - `active_signals` list
+  - `event_count`
+
+### AI-relevant takeaway
+
+This file is the schema for the alarm panel itself. It stores the panel’s summary state and the list of active conditions driving that state.
+
+------------------------------------------------------------------------
+
+Here’s the compact AI-focused description for `house_schema.py`.
+
+***
+
+## File: `house_schema.py`
+
+### Module role
+
+This file defines Pydantic models for the static building layout: points, room polygons, room metadata, room geometry, openings, floors, and the overall house schema.
+
+### Models
+
+- `Point`  
+  Basic 2D coordinate with `x`, `y`.
+
+- `RoomPolygon`  
+  A polygon made of a list of `Point` objects.
+
+- `RoomMeta`  
+  Room metadata:
+  - `id`, `name`, `floor`,
+  - `type` (one of: living, kitchen, hall, bedroom, bathroom, stairs, utility).
+
+- `RoomGeometry`  
+  Geometric data for a room:
+  - `length_m`, `width_m`, `height_m`,
+  - `area_m2`, `volume_m3`,
+  - `polygon` (room footprint),
+  - `label_anchor` (text placement),
+  - `sensor_anchor` (detector icon placement).
+
+- `OpeningGeometry`  
+  Geometric and semantic data for an opening between rooms:
+  - identity and connectivity (`id`, `from_room`, `to_room`, `kind` door/window/vent),
+  - dimensions (`width_m`, `height_m`, `sill_height_m`),
+  - state (`is_open`),
+  - geometry (`segment` points),
+  - visualization/placement hints (`placement_point`, `wall_side`, `swing_direction`, `normal_hint`, `offset_m`, `visual_room`).
+
+- `FloorSchema`  
+  Floor-level layout:
+  - `id`, `name`,
+  - `outline` polygon,
+  - lists of `room_ids` and `opening_ids`.
+
+- `HouseSchema`  
+  Top-level building schema:
+  - `id`, `name`,
+  - units (default `"m"`),
+  - list of `FloorSchema` entries.
+
+### AI-relevant takeaway
+
+This file provides the structural schema for the building geometry and connectivity. Other parts of the system (state manager, simulation engine, frontend) use these models to know how rooms and openings are arranged.
+
+-----------------------------------------------------
+
+Here’s the compact AI-focused description for `prototype_house.py`.
+
+***
+
+## File: `prototype_house.py`
+
+### Module role
+
+This file instantiates a specific house layout using the `house_schema` models. It defines:
+
+- the prototype house schema,
+- per-room metadata and geometry,
+- and opening/door definitions between rooms.
+
+### Key objects
+
+- `HOUSE_SCHEMA: HouseSchema`  
+  Single house:
+  - `id="house_01"`, `name="Prototype House"`,
+  - one floor (`id="ground"`, `name="Ground Floor"`),
+  - floor outline as a rectangle (0,0)–(12,8),
+  - `room_ids`: living, kitchen, hall, bedroom_1, bedroom_2, bath,
+  - `opening_ids`: five doors connecting these rooms.
+
+- `ROOM_METAS: dict[str, RoomMeta]`  
+  Metadata for each room:
+  - IDs and names (e.g. `"living"`, `"Living Room"`),
+  - all on `floor="ground"`,
+  - typed as living, kitchen, hall, bedroom, bathroom.
+
+- `ROOM_GEOMETRIES: dict[str, RoomGeometry]`  
+  Geometry for each room:
+  - dimensions (`length_m`, `width_m`, `height_m`),
+  - area and volume,
+  - rectangular `polygon` coordinates in floor space,
+  - `label_anchor` for room text,
+  - `sensor_anchor` for detector placement.
+
+- `OPENINGS: dict[str, OpeningGeometry]`  
+  Doors between rooms:
+  - `door_living_hall`, `door_kitchen_hall`, `door_hall_bed1`, `door_hall_bed2`, `door_hall_bath`,
+  - each with `from_room`, `to_room`, `kind="door"`,
+  - width/height, `is_open` initial state,
+  - `segment` endpoints (door line),
+  - `placement_point`, `wall_side`, `swing_direction`, `normal_hint`, `offset_m`, `visual_room` for drawing/interaction.
+
+### AI-relevant takeaway
+
+This file provides the concrete house instance used by the simulator: it’s the source of `HOUSE_SCHEMA`, `ROOM_METAS`, `ROOM_GEOMETRIES`, and `OPENINGS` that `state_manager.build_initial_state()` imports and uses.
+
+
+
